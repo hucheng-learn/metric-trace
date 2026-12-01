@@ -1,0 +1,254 @@
+
+5. 元数据模块_上
+6. 元数据处理(中)
+   6.1 章节实现介绍
+
+         主要目标: 并不是检索! [设计es中存储数据结构 / 提供es同步的方法 ] (关键字 ik + bm25  /  语义匹配  向量 + cosine)
+
+         TF(词频)-IDF(逆词频)[维护了一个词表 常规用词] :  关键词匹配打分算法 (老旧)    关键词 ->  文本段落  ->  出现 -> 分值 (高 -> 相关度高 / 相关度低)
+
+                        我们  -> 我们都是好青年! 好好学习,不迟到,不请假,不早退! 我们真的很好! 我们好! 大m家好!  -> 高 1             3
+                                                                                                                 TF词频决定!
+                                哈哈哈,嘿嘿,二大爷忙啥呢最近,我们都想他了!!                               -> 低  2
+
+                                我们,哈哈我们,嘿嘿 我们!                                               -> 高  3  >  高1
+
+                        二狗子  -> 二狗子是啥? 你们知道么? 你们看过盗墓笔记么? 一直吃尸体长大的狗就叫作二狗子,二狗子可以拉船!  ->  高  4
+
+
+                        4 > [IDF 逆词频] 3  > [文本长度] 1 > [词频]  2
+
+                        TF-IDF -> 无节制 -> 命中的关键词多,分数会不断的累加!   1   100
+
+         BM25 : 优化了词频的限制!  不会随着词频的增加,分数无限的增加!!!
+
+   6.2  es中的数据存储结构如何设计?
+        查询 [华东地区] 的 [娃哈哈] 的 [销售总额]
+
+        原材料:
+            pgsql
+                    table_info
+                    column_info
+                    metric_info
+                                               ---> es中存储 [1.列的信息(table) 2.口径信息 3.值的信息 ]
+            doris
+                    value_info
+
+        存储设计:  看需求 (要啥数据,就分几类)  设计查询方式(查询方式/权重)
+
+            es:  数据分类存储 index [库]  / 数据可以理解成按[行]存储 [document]
+                 ik+bm25 || 语义和向量搜索
+
+                 列的信息 [索引] (名称 / 描述 / [别名,....])   [列的信息 / 列对应的表信息]
+                        列的数量 = 10 => 一个列 [2 - n] 条数据 => [20,20+别名数量和]
+                        名称(搜索 字符串) = 稠密向量 -> 列的整体信息 [1 列名 表名...]       <--- 关键字 [ * 8 ]
+                        描述(搜索 字符串) = 稠密向量 -> 列的整体信息 [1 列名 表名...]       <--- 关键字 [ * 6 ]
+                  一个列                                                        [名字/描述/别名 权重不同]
+                        别名(搜索 字符串) = 稠密向量 -> 列的整体信息 [1 列名 表名...]       <--- 关键字 [ * 4 ]
+                        别名(搜索 字符串) = 稠密向量 -> 列的整体信息 [1 列名 表名...]       <--- 关键字 [ * 4 ]
+
+                 口径的信息 [索引] (名称 / 描述 / [别名,....]) [口径信息]
+                        一个口径 [2-n] 条数据
+                        名称  = 稠密向量 -> 口径的整体信息
+                        描述  = 稠密向量 -> 口径的整体信息
+                        别名  = 稠密向量 -> 口径的整体信息
+                        别名  = 稠密向量 -> 口径的整体信息
+
+                 值的信息 [索引]                            [值得信息]
+                        一个值就是一条数据
+
+                        值  (稠密向量 没有向量搜索! )   where 后面条件值 用户模糊值 确定 并不是语义!
+
+           查询: 最终是如何获取列的信息? 列的整体信息
+
+                 一个列 / 一个口径 -> 每个查询两遍
+
+                               关键字      ->  关键字 + bm25 [1 2 38]
+                      列/口径                                         -> 融合 [rrf = 1/rank+50] -> top k
+                               稠密向量    ->  knn 向量检索    [-1 0 1]
+
+                 一个值 -> 每个查询一遍
+
+                      值(关键字 + bm25) -> 分 -> top k
+
+
+          查询细节: 关键字如何打分
+               [
+                  名称(搜索 字符串)    -> 关键字 *  8
+                  描述(搜索 字符串)    -> 关键字 *  6
+                                                            -> 累加 | 最高 (选 宁吃仙桃一个,不吃烂桃一筐)
+                  别名(搜索 字符串)    -> 关键字 *  4
+                  别名(搜索 字符串)    -> 关键字 *  4
+               ]
+
+
+   6.3  存储方案理解总结
+
+       1. 为啥存储三份数据 [列 / 口径 / 值],没有表信息!
+       2. 为啥 列和口径要分成多份存储 (名称/描述/别名), 而值不需要!
+       3. 为啥 列和口径除了关键字还需要配向量检索,而值不需要向量检索!
+       4. 为啥 存储到es的id 不使用随机字符! 使用uuid5自己维护 [列->(表名,列名) 口径->(口径-表名-列名) 值->(表名->列名->值)]  方便更新! \
+       5. 大致理解 es是如何检索!
+
+                列  2 [关键字+向量] -> rrf -> top k
+                口  2 [关键字+向量] -> rrf -> top k
+                值  1 [关键字] -> top k
+
+   6.4  列和口径持久层实现
+        位置: app/metadata/repositories/semantic_index.py
+        函数: reset_index  self._client.options(ignore_status=404).indices.delete() 删除的时候可能本身不存在 404直接异常后续无法继续!
+                indices.delete(index=索引)
+                indices.create(index=索引的名称,mapping=映射结构)
+             write_documents  向es导入数据  column metric -> es
+                operations => [ {{"index": {"_index": self._index_name, "_id": document.id}}},{数据} ]
+                bulk(operations=operations -> 批量的数据, refresh=False -> 不会立即写到磁盘! 对方查询不到, es默认1秒自己写入! 性能提升的手段)
+             search_text_hits()  text属性搜索
+                search(index=索引,query=>查询语句DSL,size=x)
+                   "query" : {
+                                "bool": {
+                                    "must": [
+                                        "dis_max": {
+                                            "queries": [
+                                                {
+                                                    "bool":{
+                                                           "filter" : [{ "term" : {"text_type" : "name/des..."} }],
+                                                           "must"   : [{ "term" : {"text.raw" :  "值"}   }]
+                                                    }
+                                                    boost: 8/6/4
+                                                } ...
+                                                {"match_phrase": {"text": {"query": query, "boost": 2.0}}},  # 短语匹配，连续词语优先
+                                                {"match": {"text": query}},  # 普通分词匹配兜底
+                                                # match_phrase：词连续、顺序一致才命中，要求更严，匹配到说明相关性更强
+                                                # match：只要有重合的词就命中，宽松，不要求连续，用来兜底，防止漏数据
+                                            ]
+                                        }
+                                    ],  -> 五路检索的最高分
+
+                                    "filter": [self._resource_filter(catalog_keys)],  # 过滤白名单  resource_key -> 库/表 resource_keys
+                                }
+                             }
+            search_vector_hits() 向量检索路
+                knn: dict[str, Any] = {
+                    "field": "embedding",  # 向量字段名
+                    "query_vector": embedding,  # 待检索的输入向量
+                    "k": limit,  # 期望返回多少条结果  5
+                    #  最多 10000  limit * 10 最少 100
+                    "num_candidates": min(10_000, max(100, limit * 10)),  # 内部候选池大小，候选越多精度越高、速度越慢
+                    "similarity": score_threshold,  # 相似度最低阈值，低于该值直接过滤
+                }
+
+                search(
+                    index=self._index_name,
+                    knn=knn,
+                    size=limit,
+                )
+
+   6.5 column/metric持久层子类
+       列的es持久层: app/metadata/repositories/column_index.py
+       口径的es持久层: app/metadata/repositories/metric_index.py
+       提供了不同的索引名/pyload的类型以及filter过滤条件而已!
+   6.6 value持久层
+       位置: app/metadata/repositories/value_index.py
+       函数:  uuid.uuid5(uuid.NAMESPACE_URL, identity)  -> value生成唯一的表示id -> [value , 表名 , 列名 , value的值]
+             reset_index  -> 全量  先删除,再创建  ensure_index -> 增量 判断如果不存在,创建  -> client.indies.exit(index=name)
+
+   6.7 es的服务层 -> 调用两个持久层
+       目标: 实现全量和增量更新,不实现查询 (下)!
+       位置: app/metadata/services/index.py
+       方法:
+            1. yaml解析和校验: parse_metadata_yaml [yaml加载配置->dict->basemode.model_validate(dict) -> 校验 类型 属性命名 嵌套结构 数量]
+                                         -> _validate_metadata_config [去重判断数量 / 列的引用是否存在 / 口径的引用是否存在]
+            2. 全量更新 import_full : 1. 读取yaml + doris(校验 / 表主键  / 表所有列 )  TableInfo ColumnInfo  MetricInfo -> orm对象
+                                     2. 重置索引 reset_index -> es -> 三个索引删除
+                                     3. 重置meta  ._meta_repo.replace_catalog 删除 + 重新插入表数据
+                                     4. _build_column_indexes  导入三个索引的数据 metic/column -> write_documents  value -> upset
+                                     5. self._sync_column_values( [tuple(t_name,c_name) , mode = full  ]  批量触发同步
+                                            -> _sync_column_value_index(t_name,c_name,mode=full)    单个具体的列进行同步
+                                                ->  self._run_value_sync(t_name, c_name, cursor_column, cursor_value, mode=requested_mode  同步指定列的值!   es
+                                                        mode 全量->查询所有这个列对应的数据(去重)
+                                                                 增量->查询指定范围列对应的数据   < 上限   if 下限有  >= 下限
+                                                            value_es_index -> upset(xxx)  更新条数  /  upper_value
+                                                   ->   await self._meta_repo.update_value_index_cursor( 更新新的水位值  column value_index_cursor = {column : 值}
+
+            3. 增量更新 import_incremental_values    value索引
+                                      5. self._sync_column_values( [tuple(t_name,c_name) , mode = full  ]  批量触发同步
+                                            -> _sync_column_value_index(t_name,c_name,mode=full)    单个具体的列进行同步
+                                                ->  self._run_value_sync(t_name, c_name, cursor_column, cursor_value, mode=requested_mode  同步指定列的值!   es
+                                                        mode 全量->查询所有这个列对应的数据(去重)
+                                                                 增量->查询指定范围列对应的数据   < 上限   if 下限有  >= 下限
+                                                            value_es_index -> upset(xxx)  更新条数  /  upper_value
+                                                   ->   await self._meta_repo.update_value_index_cursor( 更新新的水位值  column value_index_cursor = {column : 值}
+
+   6.8  导入脚本检查模块
+
+        uv run python -m app.metadata.check_metadata_index
+
+7. 元数据处理_下
+
+   7.1 模块的主要目标
+       提前: 中完成了 三个索引 查询 以及 插入数据持久层!  并且了 同步数据的服务 (全量和增量)
+       目标: 1. 多路查询和融合 2. 补全上下文信息(列->其他完整信息->原因) 3. 封装工具和服务
+   7.2 sql上下文检索过程
+       步骤1: 使用模型/工具进行分词  自然语言的问题 -> 关键词
+       步骤2: 定义方法决定触发记录查询和分发
+       步骤3: 分别调用对应的路进行查询   一个关键字 =  2 + 2 + 1  =5路
+       步骤4: 多关键词检索下,并发量需要控制,信号量控制并发数据! 8 ->  16 * 2 = 32
+       步骤5: 2 [融合] + 2 [融合] + 1 5路结果进行同索引路融合 + topk截取
+               (表名.列名) 1.0
+               (口径) 1.0
+               ....
+       步骤6: (换实体)将查询的信息转成对应的实体 () -> ColumnInfo ...
+       步骤7: (走关系)查询列关联的完整表的其他列以及外键表信息...
+       步骤8: (找原因)设定六种原因,给列添加原因,让模型更清晰理解,更好拼接sql语句
+       步骤9: 汇总拼接模型上下文即可
+
+   7.3 并发限制的语法说明
+
+       gather(1,2,3,4,5,6,7,8,9,10...N) gather可以同一时刻执行n个协程! 服务器肯能不执行高并发需求! 需要限制gather的执行并发数量!
+
+       方案1: N -> 批量
+
+             options = [ N  ]
+
+             for index in range(0,len(options),batch_size=8)
+                 current_options = options[index,index+batch_size]
+                 await asyncio.gather( * current_options )
+
+       方案2: 信号量(信号灯/令牌桶)
+
+           令牌桶 = 并发限制 = 信号量
+
+           步骤1: 声明信号量对象,并且指定并发的数量 self._index_query_semaphore = asyncio.Semaphore(8)
+           步骤2: 定义信号量获取的函数 [包装函数(要执行的协程)]
+                 async def _run_index_query(要执行的协程)
+                     async with self._index_query_semaphore:  -> 信号量获取数据! 1
+                            return await operation  # 执行目标协程
+                     # 将数据返回信号量 1
+
+   7.4 recall数据检索的流程
+       1. recall函数 查询的汇总
+          2.  await self._retrieve(context)
+                根据查询分类 column / metric / value 进行对应分发调用
+             3.  触发具体的查询
+                   self._collect_column_matches(context, embeddings)
+                   await self._collect_metric_matches(context, embeddings)   _collect_semantic_matches
+                                                                                                          _run_index_query( 信号量)
+                   await self._collect_value_matches(context)
+
+
+
+
+今日总结:
+    1. es中三个索引相关的持久层操作类 (查询/数据插入)
+    2. 定义了同步服务 index.py  全量和增量更新
+    3. 分析完整查询流程  持久层检索 -> rrf融合 -> 排序和topk截取 -> 转实体 -> 找关系 -> 查原因 -> 拼接上下文
+    4. 并发执行限制问题 1. 自己批量 2. 信号量的使用
+
+你们肯定要总结:
+  流程图
+    1. 全量和增量更新的流程
+    2. 检索和查询的流程
+  技术点
+    es的crud操作
+    协程基本使用 + 信号量
+

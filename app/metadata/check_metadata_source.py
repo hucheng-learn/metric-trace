@@ -43,6 +43,7 @@ async def _build_catalog(
             [column.name for column in table_config.columns],
             COLUMN_EXAMPLE_LIMIT,
         )
+        # 两路合并(conf/meta_config.yaml和doris的information_schema) → TableInfo / ColumnInfo / MetricInfo
         tables.append(
             TableInfo(
                 name=table_config.name,
@@ -86,6 +87,7 @@ async def _build_catalog(
 
 
 async def main() -> None:
+    # 读取 conf/meta_config.yaml（人工维护的业务口径）
     config = MetaConfig.model_validate(
         yaml.safe_load((CONFIG_DIR / "meta_config.yaml").read_text(encoding="utf-8"))
     )
@@ -107,11 +109,13 @@ async def main() -> None:
                 "dim_date", ["date_key", "calendar_year"], 5
             )
             print(f"  dim_date 样例: {samples}")
+            # 连接 Doris，读 information_schema 真实结构
             tables, columns, metrics = await _build_catalog(config, source)
 
         async with meta.session() as session:
             repo = MetaPGRepo(session)
             async with session.begin():
+                # replace_catalog 全量替换（先清后插，失败整体回滚）
                 await repo.replace_catalog(tables, columns, metrics)
             print("PG 侧：目录已写入 meta 库")
             table_infos = await repo.list_table_infos()
@@ -122,6 +126,7 @@ async def main() -> None:
                 f"column_info={len(column_infos)} "
                 f"metric_info={len(metric_infos)}"
             )
+            # 读取校验  get_table_info("dim_date")
             one = await repo.get_table_info("dim_date")
             print(f"  dim_date 角色={one.role} 主键={one.primary_key_columns}")
             column = await repo.get_column_info("dim_date", "date_key")
