@@ -15,7 +15,12 @@ from yaml import YAMLError
 
 from app.metadata import errors as meta_error
 from app.metadata.config import MetaConfig
-from app.metadata.models.catalog import (
+from app.metadata.models.es.search import (
+    SemanticIndexDocument,
+    SemanticTextType,
+    ValueIndexSyncMode,
+)
+from app.metadata.models.pg.catalog import (
     COLUMN_EXAMPLE_LIMIT,
     ColumnInfo,
     ColumnKey,
@@ -25,11 +30,6 @@ from app.metadata.models.catalog import (
     column_key_reference,
     column_resource_key,
     serialize_column_examples,
-)
-from app.metadata.models.search import (
-    SemanticIndexDocument,
-    SemanticTextType,
-    ValueIndexSyncMode,
 )
 from app.metadata.repositories.column_index import ColumnESRepo
 from app.metadata.repositories.metric_index import MetricESRepo
@@ -145,8 +145,8 @@ class MetaIndexService:
         """作用：全量导入入口——校验源表后替换 PG 目录，重建三份索引。"""
         # 实现步骤：校验造实体 → 清三个索引 → 事务替换目录 → 字段/指标/取值索引依次重建
         # 顺序不能换：先校验源表 → 再清空三个索引 → 再替换 PG 目录 → 最后重建三类索引
-        # 先清索引后写库：中途失败时，宁可索引空着（可重建），也不要库里是新目录、索引是旧数据
-        # 第 1 步：逐表校验源表/游标列/字段存在性，同时构造三类实体；失败整体抛错
+        # 先清索引后写库：中途失败时，宁可索引空着（可重建），也不要PG里的业务元数据是新数据、索引确实是旧数据
+        # 第 1 步：去Doris核对配置里的表名、字段名/游标列/字段存在性，同时构造三类实体；失败整体抛错
         table_infos, column_infos, metric_infos = await self._build_metadata(
             meta_config
         )

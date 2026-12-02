@@ -9,7 +9,7 @@ import yaml
 from sqlalchemy import text
 
 from app.metadata.config import MetaConfig
-from app.metadata.models.catalog import (
+from app.metadata.models.pg.catalog import (
     COLUMN_EXAMPLE_LIMIT,
     ColumnInfo,
     MetricInfo,

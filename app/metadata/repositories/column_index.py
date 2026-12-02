@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from app.metadata.models.catalog import ColumnInfo, ColumnKey, column_resource_key
+from app.metadata.models.pg.catalog import ColumnInfo, ColumnKey, column_resource_key
 from app.metadata.repositories.semantic_index import SemanticIndexRepo
 
 

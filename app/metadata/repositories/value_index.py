@@ -8,8 +8,8 @@ from typing import Any, ClassVar
 
 from elasticsearch import AsyncElasticsearch
 
-from app.metadata.models.catalog import ColumnKey, ValueInfo, column_resource_key
-from app.metadata.models.search import SearchHit
+from app.metadata.models.es.search import SearchHit
+from app.metadata.models.pg.catalog import ColumnKey, ValueInfo, column_resource_key
 
 
 def _value_document_id(value_info: ValueInfo) -> str:

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from app.metadata.models.catalog import MetricInfo
+from app.metadata.models.pg.catalog import MetricInfo
 from app.metadata.repositories.semantic_index import SemanticIndexRepo
 
 

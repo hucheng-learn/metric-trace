@@ -6,7 +6,7 @@
 
 from elasticsearch import AsyncElasticsearch
 
-from app.metadata.models.catalog import column_resource_key
+from app.metadata.models.pg.catalog import column_resource_key
 from app.metadata.repositories.column_index import ColumnESRepo
 from app.metadata.repositories.metric_index import MetricESRepo
 from app.metadata.repositories.postgres import MetaPGRepo

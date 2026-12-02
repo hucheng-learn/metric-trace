@@ -1,4 +1,3 @@
-# 文件：app/metadata/models/catalog.py
 """元数据目录模型。
 用途：维护Doris数据仓库的业务语义元数据，给Agent生成SQL提供表、字段、指标、关联关系、样例值、取值索引等信息。
 表结构：

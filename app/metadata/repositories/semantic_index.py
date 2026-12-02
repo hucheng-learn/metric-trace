@@ -9,7 +9,7 @@ from elasticsearch import AsyncElasticsearch
 from loguru import logger
 
 from app.metadata.errors import CorruptedSemanticIndexDocumentError
-from app.metadata.models.search import (
+from app.metadata.models.es.search import (
     SearchHit,
     SemanticIndexDocument,
     SemanticTextType,

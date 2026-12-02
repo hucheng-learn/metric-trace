@@ -6,9 +6,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.metadata.models.catalog import ColumnReference
+from app.metadata.models.pg.catalog import ColumnReference
 
-# 可检索的三类资源：字段、指标、字段枚举取值
+# 可检索的三类资源：列、口径、值
 SemanticResourceType = Literal["column", "metric", "value"]
 # 资源拆成多条文档，标记这条文本是名称/描述/别名，用来做boost加权
 SemanticTextType = Literal["name", "description", "alias"]

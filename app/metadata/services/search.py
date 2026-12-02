@@ -7,14 +7,7 @@ from typing import Literal, TypeVar
 
 from loguru import logger
 
-from app.metadata.models.catalog import (
-    ColumnInfo,
-    ColumnKey,
-    MetricInfo,
-    TableInfo,
-    column_reference_key,
-)
-from app.metadata.models.search import (
+from app.metadata.models.es.search import (
     InclusionReason,
     SearchHit,
     SemanticColumnRecallResult,
@@ -25,6 +18,13 @@ from app.metadata.models.search import (
     SemanticResourceType,
     SemanticTableContext,
     SemanticValueRecallResult,
+)
+from app.metadata.models.pg.catalog import (
+    ColumnInfo,
+    ColumnKey,
+    MetricInfo,
+    TableInfo,
+    column_reference_key,
 )
 from app.metadata.repositories.column_index import ColumnESRepo
 from app.metadata.repositories.metric_index import MetricESRepo
@@ -1108,3 +1108,57 @@ class SemanticResourceRecallService:
             )
             for (t_name, c_name, value), rank_score in ranked_values
         ]
+
+
+if __name__ == "__main__":
+    from contextlib import AsyncExitStack
+
+    from elasticsearch import AsyncElasticsearch
+
+    from app.metadata.repositories.postgres import MetaPGRepo
+    from app.shared.async_runtime import run_async
+    from app.shared.clients.postgres_client_manager import PostgresClientManager
+    from app.shared.config.app_config import cfg
+
+    async def main() -> None:
+        request = SemanticResourceRecallRequest(
+            terms=["手机"],
+            resource_types=["value"],
+            limit_per_type=3,
+        )
+
+        async with AsyncExitStack() as resources:
+            postgres = PostgresClientManager(cfg.meta_postgresql, MetaBase)
+            resources.push_async_callback(postgres.close)
+
+            async with asyncio.timeout(10), postgres.session() as session:
+                repo = MetaPGRepo(session)
+                tables = await repo.list_table_infos()
+                columns = await repo.list_column_infos()
+
+            catalog = SemanticCatalog(
+                tables={table.name: table for table in tables},
+                columns={(column.t_name, column.name): column for column in columns},
+                metrics={},  # 本例只测取值召回
+            )
+            es = await resources.enter_async_context(
+                AsyncElasticsearch(
+                    hosts=[f"http://{cfg.elasticsearch.host}:{cfg.elasticsearch.port}"],
+                    request_timeout=5,
+                    max_retries=0,
+                )
+            )
+            embedding = EmbeddingClient(cfg.embedding)
+            resources.push_async_callback(embedding.close)
+
+            service = SemanticResourceRecallService(
+                embedding_client=embedding,
+                column_repo=ColumnESRepo(es),
+                metric_repo=MetricESRepo(es),
+                value_repo=ValueESRepo(es),
+                catalog=catalog,
+            )
+            result = await service.recall(request)
+            print(result.model_dump_json(indent=2))
+
+    run_async(main())

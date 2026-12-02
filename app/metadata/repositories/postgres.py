@@ -9,7 +9,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.metadata import errors as meta_error
-from app.metadata.models.catalog import (
+from app.metadata.models.pg.catalog import (
     ColumnInfo,
     ColumnMetric,
     ColumnReference,
