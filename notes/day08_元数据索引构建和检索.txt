@@ -1,0 +1,490 @@
+
+5. 元数据模块_上
+6. 元数据处理(中)
+   6.1 章节实现介绍
+
+         主要目标: 并不是检索! [设计es中存储数据结构 / 提供es同步的方法 ] (关键字 ik + bm25  /  语义匹配  向量 + cosine)
+
+         TF(词频)-IDF(逆词频)[维护了一个词表 常规用词] :  关键词匹配打分算法 (老旧)    关键词 ->  文本段落  ->  出现 -> 分值 (高 -> 相关度高 / 相关度低)
+
+                        我们  -> 我们都是好青年! 好好学习,不迟到,不请假,不早退! 我们真的很好! 我们好! 大家好!  -> 高 1             3
+                                                                                                                 TF词频决定!
+                                哈哈哈,嘿嘿,二大爷忙啥呢最近,我们都想他了!!                               -> 低  2
+
+                                我们,哈哈我们,嘿嘿 我们!                                               -> 高  3  >  高1
+
+                        二狗子  -> 二狗子是啥? 你们知道么? 你们看过盗墓笔记么? 一直吃尸体长大的狗就叫作二狗子,二狗子可以拉船!  ->  高  4
+
+
+                        4 > [IDF 逆词频] 3  > [文本长度] 1 > [词频]  2
+
+                        TF-IDF -> 无节制 -> 命中的关键词多,分数会不断的累加!   1   100
+
+         BM25 : 优化了词频的限制!  不会随着词频的增加,分数无限的增加!!!
+
+   6.2  es中的数据存储结构如何设计?
+        查询 [华东地区] 的 [娃哈哈] 的 [销售总额]
+
+        原材料:
+            pgsql
+                    table_info
+                    column_info
+                    metric_info
+                                               ---> es中存储 [1.列的信息(table) 2.口径信息 3.值的信息 ]
+            doris
+                    value_info
+
+        存储设计:  看需求 (要啥数据,就分几类)  设计查询方式(查询方式/权重)
+
+            es:  数据分类存储 index [库]  / 数据可以理解成按[行]存储 [document]
+                 ik+bm25 || 语义和向量搜索
+
+                 列的信息 [索引] (名称 / 描述 / [别名,....])   [列的信息 / 列对应的表信息]
+                        列的数量 = 10 => 一个列 [2 - n] 条数据 => [20,20+别名数量和]
+                        名称(搜索 字符串) = 稠密向量 -> 列的整体信息 [1 列名 表名...]       <--- 关键字 [ * 8 ]
+                        描述(搜索 字符串) = 稠密向量 -> 列的整体信息 [1 列名 表名...]       <--- 关键字 [ * 6 ]
+                  一个列                                                        [名字/描述/别名 权重不同]
+                        别名(搜索 字符串) = 稠密向量 -> 列的整体信息 [1 列名 表名...]       <--- 关键字 [ * 4 ]
+                        别名(搜索 字符串) = 稠密向量 -> 列的整体信息 [1 列名 表名...]       <--- 关键字 [ * 4 ]
+
+                 口径的信息 [索引] (名称 / 描述 / [别名,....]) [口径信息]
+                        一个口径 [2-n] 条数据
+                        名称  = 稠密向量 -> 口径的整体信息
+                        描述  = 稠密向量 -> 口径的整体信息
+                        别名  = 稠密向量 -> 口径的整体信息
+                        别名  = 稠密向量 -> 口径的整体信息
+
+                 值的信息 [索引]                            [值得信息]
+                        一个值就是一条数据
+
+                        值  (稠密向量 没有向量搜索! )   where 后面条件值 用户模糊值 确定 并不是语义!
+
+           查询: 最终是如何获取列的信息? 列的整体信息
+
+                 一个列 / 一个口径 -> 每个查询两遍
+
+                               关键字      ->  关键字 + bm25 [1 2 38]
+                      列/口径                                         -> 融合 [rrf = 1/rank+50] -> top k
+                               稠密向量    ->  knn 向量检索    [-1 0 1]
+
+                 一个值 -> 每个查询一遍
+
+                      值(关键字 + bm25) -> 分 -> top k
+
+
+          查询细节: 关键字如何打分
+               [
+                  名称(搜索 字符串)    -> 关键字 *  8
+                  描述(搜索 字符串)    -> 关键字 *  6
+                                                            -> 累加 | 最高 (选 宁吃仙桃一个,不吃烂桃一筐)
+                  别名(搜索 字符串)    -> 关键字 *  4
+                  别名(搜索 字符串)    -> 关键字 *  4
+               ]
+
+
+   6.3  存储方案理解总结
+
+       1. 为啥存储三份数据 [列 / 口径 / 值],没有表信息!
+       2. 为啥 列和口径要分成多份存储 (名称/描述/别名), 而值不需要!
+       3. 为啥 列和口径除了关键字还需要配向量检索,而值不需要向量检索!
+       4. 为啥 存储到es的id 不使用随机字符! 使用uuid5自己维护 [列->(表名,列名) 口径->(口径-表名-列名) 值->(表名->列名->值)]  方便更新! \
+       5. 大致理解 es是如何检索!
+
+                列  2 [关键字+向量] -> rrf -> top k
+                口  2 [关键字+向量] -> rrf -> top k
+                值  1 [关键字] -> top k
+
+   6.4  列和口径持久层实现
+        位置: app/metadata/repositories/semantic_index.py
+        函数: reset_index  self._client.options(ignore_status=404).indices.delete() 删除的时候可能本身不存在 404直接异常后续无法继续!
+                indices.delete(index=索引)
+                indices.create(index=索引的名称,mapping=映射结构)
+             write_documents  向es导入数据  column metric -> es
+                operations => [ {{"index": {"_index": self._index_name, "_id": document.id}}},{数据} ]
+                bulk(operations=operations -> 批量的数据, refresh=False -> 不会立即写到磁盘! 对方查询不到, es默认1秒自己写入! 性能提升的手段)
+             search_text_hits()  text属性搜索
+                search(index=索引,query=>查询语句DSL,size=x)
+                   "query" : {
+                                "bool": {
+                                    "must": [
+                                        "dis_max": {
+                                            "queries": [
+                                                {
+                                                    "bool":{
+                                                           "filter" : [{ "term" : {"text_type" : "name/des..."} }],
+                                                           "must"   : [{ "term" : {"text.raw" :  "值"}   }]
+                                                    }
+                                                    boost: 8/6/4
+                                                } ...
+                                                {"match_phrase": {"text": {"query": query, "boost": 2.0}}},  # 短语匹配，连续词语优先
+                                                {"match": {"text": query}},  # 普通分词匹配兜底
+                                                # match_phrase：词连续、顺序一致才命中，要求更严，匹配到说明相关性更强
+                                                # match：只要有重合的词就命中，宽松，不要求连续，用来兜底，防止漏数据
+                                            ]
+                                        }
+                                    ],  -> 五路检索的最高分
+
+                                    "filter": [self._resource_filter(catalog_keys)],  # 过滤白名单  resource_key -> 库/表 resource_keys
+                                }
+                             }
+            search_vector_hits() 向量检索路
+                knn: dict[str, Any] = {
+                    "field": "embedding",  # 向量字段名
+                    "query_vector": embedding,  # 待检索的输入向量
+                    "k": limit,  # 期望返回多少条结果  5
+                    #  最多 10000  limit * 10 最少 100
+                    "num_candidates": min(10_000, max(100, limit * 10)),  # 内部候选池大小，候选越多精度越高、速度越慢
+                    "similarity": score_threshold,  # 相似度最低阈值，低于该值直接过滤
+                }
+
+                search(
+                    index=self._index_name,
+                    knn=knn,
+                    size=limit,
+                )
+
+   6.5 column/metric持久层子类
+       列的es持久层: app/metadata/repositories/column_index.py
+       口径的es持久层: app/metadata/repositories/metric_index.py
+       提供了不同的索引名/pyload的类型以及filter过滤条件而已!
+   6.6 value持久层
+       位置: app/metadata/repositories/value_index.py
+       函数:  uuid.uuid5(uuid.NAMESPACE_URL, identity)  -> value生成唯一的表示id -> [value , 表名 , 列名 , value的值]
+             reset_index  -> 全量  先删除,再创建  ensure_index -> 增量 判断如果不存在,创建  -> client.indies.exit(index=name)
+
+   6.7 es的服务层 -> 调用两个持久层
+       目标: 实现全量和增量更新,不实现查询 (下)!
+       位置: app/metadata/services/index.py
+       方法:
+            1. yaml解析和校验: parse_metadata_yaml [yaml加载配置->dict->basemode.model_validate(dict) -> 校验 类型 属性命名 嵌套结构 数量]
+                                         -> _validate_metadata_config [去重判断数量 / 列的引用是否存在 / 口径的引用是否存在]
+            2. 全量更新 import_full : 1. 读取yaml + doris(校验 / 表主键  / 表所有列 )  TableInfo ColumnInfo  MetricInfo -> orm对象
+                                     2. 重置索引 reset_index -> es -> 三个索引删除
+                                     3. 重置meta  ._meta_repo.replace_catalog 删除 + 重新插入表数据
+                                     4. _build_column_indexes  导入三个索引的数据 metic/column -> write_documents  value -> upset
+                                     5. self._sync_column_values( [tuple(t_name,c_name) , mode = full  ]  批量触发同步
+                                            -> _sync_column_value_index(t_name,c_name,mode=full)    单个具体的列进行同步
+                                                ->  self._run_value_sync(t_name, c_name, cursor_column, cursor_value, mode=requested_mode  同步指定列的值!   es
+                                                        mode 全量->查询所有这个列对应的数据(去重)
+                                                                 增量->查询指定范围列对应的数据   < 上限   if 下限有  >= 下限
+                                                            value_es_index -> upset(xxx)  更新条数  /  upper_value
+                                                   ->   await self._meta_repo.update_value_index_cursor( 更新新的水位值  column value_index_cursor = {column : 值}
+
+            3. 增量更新 import_incremental_values    value索引
+                                      5. self._sync_column_values( [tuple(t_name,c_name) , mode = full  ]  批量触发同步
+                                            -> _sync_column_value_index(t_name,c_name,mode=full)    单个具体的列进行同步
+                                                ->  self._run_value_sync(t_name, c_name, cursor_column, cursor_value, mode=requested_mode  同步指定列的值!   es
+                                                        mode 全量->查询所有这个列对应的数据(去重)
+                                                                 增量->查询指定范围列对应的数据   < 上限   if 下限有  >= 下限
+                                                            value_es_index -> upset(xxx)  更新条数  /  upper_value
+                                                   ->   await self._meta_repo.update_value_index_cursor( 更新新的水位值  column value_index_cursor = {column : 值}
+
+   6.8  导入脚本检查模块
+
+        uv run python -m app.metadata.check_metadata_index
+
+7. 元数据处理_下
+
+   7.1 模块的主要目标
+       提前: 中完成了 三个索引 查询 以及 插入数据持久层!  并且了 同步数据的服务 (全量和增量)
+       目标: 1. 多路查询和融合 2. 补全上下文信息(列->其他完整信息->原因) 3. 封装工具和服务
+   7.2 sql上下文检索过程
+       步骤1: 使用模型/工具进行分词  自然语言的问题 -> 关键词
+       步骤2: 定义方法决定触发记录查询和分发
+       步骤3: 分别调用对应的路进行查询   一个关键字 =  2 + 2 + 1  =5路
+       步骤4: 多关键词检索下,并发量需要控制,信号量控制并发数据! 8 ->  16 * 2 = 32
+       步骤5: 2 [融合] + 2 [融合] + 1 5路结果进行同索引路融合 + topk截取
+               (表名.列名) 1.0
+               (口径) 1.0
+               ....
+       步骤6: (换实体)将查询的信息转成对应的实体 () -> ColumnInfo ...
+       步骤7: (走关系)查询列关联的完整表的其他列以及外键表信息...
+       步骤8: (找原因)设定六种原因,给列添加原因,让模型更清晰理解,更好拼接sql语句
+       步骤9: 汇总拼接模型上下文即可
+
+   7.3 并发限制的语法说明
+
+       gather(1,2,3,4,5,6,7,8,9,10...N) gather可以同一时刻执行n个协程! 服务器肯能不执行高并发需求! 需要限制gather的执行并发数量!
+
+       方案1: N -> 批量
+
+             options = [ N  ]
+
+             for index in range(0,len(options),batch_size=8)
+                 current_options = options[index,index+batch_size]
+                 await asyncio.gather( * current_options )
+
+       方案2: 信号量(信号灯/令牌桶)
+
+           令牌桶 = 并发限制 = 信号量
+
+           步骤1: 声明信号量对象,并且指定并发的数量 self._index_query_semaphore = asyncio.Semaphore(8)
+           步骤2: 定义信号量获取的函数 [包装函数(要执行的协程)]
+                 async def _run_index_query(要执行的协程)
+                     async with self._index_query_semaphore:  -> 信号量获取数据! 1
+                            return await operation  # 执行目标协程
+                     # 将数据返回信号量 1
+
+   7.4 recall数据检索的流程
+       1. recall函数 查询的汇总
+          2.  await self._retrieve(context)
+                根据查询分类 column / metric / value 进行对应分发调用
+             3.  触发具体的查询
+                   self._collect_column_matches(context, embeddings)
+                   await self._collect_metric_matches(context, embeddings)   _collect_semantic_matches
+                                                                                                          _run_index_query( 信号量)
+                   await self._collect_value_matches(context)
+
+                  4. _merge_hits()
+                             获取每个关键字的结果列表 -> 1. 检查在不在白名单/有没有重复(靠后的不要) 2. key scores rank [归一化]
+                      5.  _add_candidate_score(key scores rank )
+                                融合 + 计算 = rrf  ->  scores{key : 最终得分}
+
+                  column_scores: dict[ColumnKey, float] = field(default_factory=dict)   ->  列的查询结果  {key:分}
+                  # 指标分数同上，key 是指标名（如 "下单GMV"）
+                  metric_scores: dict[str, float] = field(default_factory=dict)         ->  口径查询结果  {key:分}
+                    # 取值分数同上，key 是 (表,列,值) 三元组
+                  value_scores: dict[ValueKey, float] = field(default_factory=dict)     ->  值的查询结果  {key:分}
+
+       ===================================================
+
+       1. _build_response()  补全  [排序 / 归一化 / 切割]  分数
+             _rank_context()
+                 _rank_candidates()
+                      1. 排序 sorted 融合(rrf)后还没有排序! rank在融合后可能发生变化!  ( -分数(1) , (0))
+                      2. for  score = current / max -> min-max ,  scores[:limit]  -> [(key,score),(...)]
+                      3. 返回 [(key,score),(...)] , bool是否截取了
+
+                 RankedCandidates(columns = [(key,score),()] , metrics , values , 是否截取...)
+
+
+       ===================================================
+
+       1. 转实体 (口径和值)
+
+            metric_results = self._build_metric_results(ranked.metrics, context)
+            value_results = self._build_value_results(ranked.values)
+
+       2. 列转实体单独处理
+
+             _add_ranked_resources(ranked)  -> 补全 column_info , 原因(直接命中) , 分数
+             _add_foreign_key_context(self) -> 外键列和被引用列
+             self._add_primary_keys()       -> 补全主键列和原因
+             _contexts : dict ( (key) , x(column_info),原因列表,分数 ) = 1 -> 直接命中列  2 -> 外键列的信息  3 ->关联被引用类的信息 4. -> 主键列
+
+       3. _contexts = { (t_name,c_name),ColumnContext(columninfo,原因,分数) }     -> 提取具体的列的信息和表的信息
+             self._build_column_results(),  -> list[列的信息]
+            self._build_table_contexts(),   -> list[表的信息]
+            返回 是否被截取 30
+
+       4. 返回综合拼接结果
+
+            SemanticResourceRecallResponse
+                ("partial" -> 内部有错误  "success" -> 全部成功, , 关键字,列的信息,口径信息,值信息,表信息,错误信息,警告信息,是否被截取)
+
+
+  7.5  准备创建服务的provider以及检索工具
+       创建服务的provider
+          位置: app/metadata/providers.py
+          方法:
+                准备了一个元数据的导入服务 (全量/增量)
+                准备了一个元数据的检索服务 (recall)
+       封装了间接调用 recall检索方法的工具
+          位置: app/metadata/services/recall_handler.py
+          为啥: agent -> 检索工具 @tool 函数  -> 工具 search (request )->   [ 查询meta的所有信息 - recall ]
+
+  =================================================================================================
+
+      元数据  1. 导入 2. 查询
+
+
+  7.6  准备和对象创建工作
+      1. app/runtime.py  创建meta/es等等相关的对象  [实例化对象]
+      2. scripts/import_metadata.py
+
+
+                               全量   uv run -m scripts.import_metadata --full
+          脚本         导入服务                                                           [debug ]
+                               增量   uv run -m scripts.import_metadata --incremental
+      3. app/metadata/runtime.py  [分布式锁   1  1 -> 分布式锁 -> 导入的服务]
+
+         导入服务 导入服务的锁对象!   导入之间是互斥的!
+
+         有人正在调用全量 , 你想调用增量导入失败!
+         有人正在调用全量 , 你想调用全量导入失败!
+         有人正在调用增量 , 你想调用全量导入失败!
+         有人正在调用增量 , 你想调用增量导入失败!
+
+      4. 导入测试脚本
+
+         导入元数据的测试脚本
+         检索元数据的测试脚本
+
+  7.7 锁
+
+      方案1:  asyncio.lock  进程锁
+                锁对象存储到进程中!
+                uv run -m scripts.import_metadata --full -> 启动一个进程 -> 一个进程触发了两个分支 1 - 锁 (信号量) -  2
+         两个进程之间是无法锁定
+                uv run -m scripts.import_metadata --full -> 启动一个进程 -> 一个进程触发了两个分支 1 - 锁 (信号量) -  2
+
+      方案2:  redis.lock    分布式锁(跨程序锁)
+              锁对象存储到redis中! 第三方软件
+
+                            uv run -m scripts.import_metadata --full -> 启动一个进程 -> 一个进程触发了两个分支 1 - 锁 (信号量) -  2
+                         /
+               [redis 锁]
+                         \
+                            uv run -m scripts.import_metadata --full -> 启动一个进程 -> 一个进程触发了两个分支 1 - 锁 (信号量) -  2
+                            uv run -m scripts.import_metadata --full -> 启动一个进程 -> 一个进程触发了两个分支 1 - 锁 (信号量) -  2
+                            uv run -m scripts.import_metadata --full -> 启动一个进程 -> 一个进程触发了两个分支 1 - 锁 (信号量) -  2
+
+      锁应该有什么能力?
+
+           锁 -> 标识(存储了一个数据) -> redis
+
+             上锁  acquire()
+                    set key 锁标识(随机数)  NX EX 60
+
+             解锁  release()
+                    del key
+                    lua - redis事务 - [1 查询, 2 比较 , 2 删除]
+                    [
+                        get key -> 随机数
+                        比较 程序 随机数 = 获取到的随机数
+                        成功: del key
+                    ]
+             防止别人抢锁  acquire()
+                    set key 锁标识 NX (Not Exist)  存在直接失败! 没有人设置过key就可以生效!
+
+             防止别人解锁  release()
+                    lua - redis事务 - [1 查询, 2 比较 , 2 删除]
+                    [
+                        get key -> 随机数
+                        比较 程序 随机数 = 获取到的随机数
+                        成功: del key
+                    ]
+             自动释放[有效时间 60s]
+
+                   set key 锁标识(随机数) NX (不存在才可以设置) EX(过去时间秒) 60
+
+             锁续约 [刷新有效时间]  extend()
+
+                  lua - redis事务 - [1 查询, 2 比较 , 2 刷新有效时间]
+                    [
+                        get key -> 随机数
+                        比较 程序 随机数 = 获取到的随机数
+                        成功: expire key EX 60
+                    ]
+
+                  定时任务 -> 20s -> 调用续约  -> task
+                                                        task_group   任务完毕/任务进程崩了/随便续约的task
+                           抢到 -> 真正的任务  -> task
+            | `acquire()` | 发 `SET key token NX EX ttl` | token 存在本地内存，是校验所有权的核心凭证         |
+            | `extend()`  | Lua 脚本：先比对 token，一致才改 TTL   | `replace_ttl=True` 是重置为 ttl，不是叠加 |
+            | `release()` | Lua 脚本：先比对 token，一致才 DEL    | 比对 + 删除在一段 Lua 里，两步原子，不会误删别人的锁   |
+
+
+
+
+8 沙箱模块导入
+  8.1 沙箱的理解和使用流程
+      理解: agent 会生成分析代码和脚本! 这些是不可控! 我们需要将生成python代码传入'沙箱环境' 执行! 最后获取执行结果!
+      流程:
+            agent -> 元数据 -> sql                     |
+            sql -> doris -> 数据 -> csv                |  --> 程序主机中
+            agent  -> 分析目标 -> 生成python分析代码      |
+                        |
+            csv(数据) / python shell代码
+                        |
+      sandbox_backend   [id / execute -> 执行命令 磁盘 / upload -> 磁盘 / down..]
+                        |
+                 沙箱[docker容器]
+                   |                               |
+           查询 ls 生成的产物 -> 前端            前端 -> 下载 -> down..
+
+  8.2 项目沙箱的设计要点和亮点!
+
+       防护1: 会话之间不能互相读文件 —— 每个会话一个 Linux UID
+
+             会话1                                        文件1             独立的用户  /data/会话id  07(4+2+1)5(4+1)0
+             会话2    -> 用户的会话 -> 一个docker容器 ->     文件2  -> linux   独立的用户  /data/会话id  0750
+             会话3                                        文件3             独立的用户  /data/会话id  0750
+       防护2: 沙箱内不能向外网络通信
+             NETWORK_MODE = "none"
+       防护3: 限制docker容器之间的资源竞争
+
+                        会话1
+             一个账号1   会话2                docker容器  2GB  会话1占有1GB 会话2占有1GB 会话3 没有...  [白头鹰 3个蛋 2个]
+                        会话3
+
+                        会话1
+             一个账号2   会话2                docker容器 2GB
+                        会话3
+
+             1.  docker 启动容器的可以添加 资源大小 --max 2gb ..
+             2.  增大docker容器创建的粒度  会话 1 = 1 docker容器   用户 1 = 1 docker容器
+
+      防护4：路径穿越 —— 逐段校验属主，不信路径字符串
+
+            /data/会话id1 -> 文件
+                                    ../ -> 上一级  会话1 使用 会话2的文件  ../会话2/
+            /data/会话id2 -> 文件
+
+            所有的文件操作 1. 都要转成绝对路径  /开头 2.检查违规字段 ../ ../ -> 默认没按好心 -> 异常处理
+
+  8.3 项目沙箱涉及的组件和组件的协作关系
+
+      细化设计的需求: (设计的目标)
+         安全隔离（目标①） :  会话专属用户和专属文件夹权限配置 ,  容器内部网络隔离  ,  容器有最大资源配置
+         资源可控（目标②） :  容器粒度是用户不是会话 ,  容器可以随时删除,但是专属的数据卷不会删除 [资源可复用性] , 容器有最大限额[8]以及关闭[停止]和回收[释放]的机制
+         多进程协调（目标③）:  redis的租约(使用租约 -> 项目 key:张三 / key:李四 1 ,操作租约 -> crud) 有租约,有人在使用 ,  不同的项目, 部署命名空间前缀 区分不同的项目!  , C3 容器再贴一张**规格摘要**（sha256 指纹），对不上就 `remove(force=True)` 重建
+                                                                                                                              docker run   [ 镜像名 -参数 ] => sha256 => 唯一资源
+                                                                                                                             会话1 -> [ 镜像名 -参数 ]  -> 复用:  sha256 ==  sha256 = 可以复用 => 直接使用
+         上层易用（目标④） : 提供标准的门面(类) 可以快速使用, 封装是你内部的事!                                                       会话2 -> [ 镜像名 -参数 ]  -> 复用:  sha256 !=  sha256 = 不可复用 => 启动容器
+
+
+     `DockerSandboxManager`   大管家 / 门面  其他的组件全是存在他的内部!  [其他的六个组件]  例如: agent(back_end = DockerSandboxManager.get_backend() )
+
+      DockerSandboxBackend    真.沙箱   agent  => DockerSandboxBackend {id / execute / up down..} => docker容器
+
+      DockerShellJobRunner    真.沙箱的小弟 真.执行对象  agent -> DockerSandboxBackend -> execute -> DockerShellJobRunner(长任务,开了协程,判断结果返回三个状态 : `completed / failed / interrupted`)  -> docker
+
+      DockerRuntimePool        真.docker容器管理  记录运行容器的数量 / 容器启动 / 容器停止 / 容器释放 , 但是他在启动 停止和方式之前需要看 RedisSandboxOwnership
+
+      RedisSandboxOwnership   账本(租约) , redis , 记录那个程序使用docker 或者那个会话正在操作docker -> 操作记录给我们记录下!   DockerRuntimePool => 停止 => 操作记录没过期 => 不能释放
+
+      SandboxArchiveStore     我们废了   up down.. ,自己写了docker容器的文件上传和下载  xxx.py   uv run /xx/xx.py
+
+      scripts.py              存储沙箱操作的常见脚本 例如 查询沙箱文件信息  ls -a ...
+
+
+
+       需要使用沙箱执行py脚本:
+
+             1. DockerSandboxManager ->  DockerSandboxBackend |  DockerRuntimePool  | RedisSandboxOwnership
+                 sandbox -> agent ||  DockerRuntimePool 启动容器 || RedisSandboxOwnership记账
+             2. DockerSandboxManager SandboxArchiveStore 向docker容器上传文件
+             3. agent调用  sandbox -> scripts -> 执行脚本 -> DockerShellJobRunner -> docker容器执行具体的命令
+             4. agent调用 sandbox -> execute -> DockerShellJobRunner -> ls查询文件信息的命令
+                 [] [] [] []
+             5. 使用 fastapi -> api -> SandboxArchiveStore -> download -> 执行的文件
+      执行动画效果! 体现四个了流程! 理解!
+
+
+  今日目标:
+      1. recall
+      2. provider / search_handler
+      3. runtime -> 需要的数据库客户端初始化
+      4. metadata.py -> 调用导入服务的外部脚本 (全量/增量)
+      5. metadata/runtime.py -> redis的分布式锁
+      6. 导入的recall检查的脚本 === debug
+      7. 介绍企业级沙箱实现方案
+
+  过程:
+     1. 代码同步 -> html勾选页面 -> 选中...
+     2. 分布式锁 (redis的原理 | redis的api) [理解]        -> 导入代码  写代码
+
+     3. 总结recall的调用流程 [debug] 思维导图              -> 思维导图 -> recall完整流程
+     4. 理解沙箱的企业级设计目标和7个组件以及调用关系          -> 思维导图 -> 沙箱7个组件的调用流程
+

@@ -569,6 +569,7 @@ class SemanticResourceRecallService:
         search_columns = "column" in context.request.resource_types and bool(
             context.catalog.columns
         )
+        # bool(字典) 就是判断字典有没有内容
         search_metrics = "metric" in context.request.resource_types and bool(
             context.catalog.metrics
         )
