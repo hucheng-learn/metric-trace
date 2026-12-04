@@ -1,0 +1,210 @@
+
+
+扩展: 沙箱模块导入
+   1. 检查配置文件
+        # 连远程redis 租约记录
+        SANDBOX_REDIS_URL=redis://119.45.106.89:6379/2
+
+        # 本地调试：沙箱 Docker 指向云服务器（需先配好免密登录；服务器部署请删除此行）
+        # 连远程docker docker容器操作地址
+        SANDBOX_DOCKER_HOST=ssh://root@119.45.106.89
+   2. 批量导入沙箱模块代码
+        项目 / sandbox -> 导入 05的沙箱代码即可
+   3. 使用沙箱
+        manager.py ...
+
+1. 执行查询和查询权限控制回顾
+
+   作用:  获取到agent已经生成好的sql -> sql执行 -> 写到文件 xx.csv -> 上传到沙箱      [元数据 -> sql -> 后置模块]
+   目标:  执行sql获取数据结构,后续进行分析
+         执行sql语句安全控制  [1.sql语句语法合法性(只读) 2. 分配对应的账号信息(系统-doris) 3. 执行过程做越权检查 ]
+
+   doris权限控制:
+
+        [ 前端 - user表(我们系统账号和密码配置了[角色]) - doris(角色和账号表)  - agent ] --- sql  --- doris
+
+                 admin / 123456 ->   user表 (admin / 123456 , admin_role)     ->  admin_role -> doris (admin_role , root , 123456 -> doris)
+
+        doris相关的sql命令,进行账号和角色以及权限控制!
+
+
+        1
+        2
+                        角色1  1 2 3                    账号1: root  角色1
+                                                                              ==    账号  角色 (1 , doris账号1 , 密码) (doris_账号表)       =   账号(系统账号) 角色(1,2,3) (user用户)
+                        角色2  1 2 3 4                  账号2: admin 角色2
+        3
+        4
+
+        相关命令:
+            # 角色的创建 / 角色权限查看 / 角色删除
+
+            CREATE ROLE `ergouzi`;   -- 建角色（幂等，重跑不报错）
+            SHOW ROLES;                                     -- 有哪些角色 + 绑了哪个账号 + 授了哪些表（排查权限第一句）
+            DROP ROLE `dataagent_growth`;                   -- 删角色：绑定关系一起没了，账号本身还在
+
+
+            # 给角色分配权限 [表 | 列 -> 查询 / 删除 ..]
+
+            -- 表级：本项目只用这一条（整表只读）
+            --  GRANT 动作和权限 ON  指定的表/列 to   角色
+            GRANT SELECT_PRIV ON `internal`.ecommerce.dwd_traffic_page_view_di TO ROLE `ergouzi`;
+            -- 库级：一次给整库，加新表不用再授（方便，但违背最小权限，别用在业务角色上）
+            GRANT SELECT_PRIV ON `internal`.ecommerce.* TO ROLE `ergouzi`;
+
+
+            -- 列级：只给几个字段，敏感列看不到；注意别再叠整表 SELECT_PRIV，否则列过滤失效
+            GRANT Select_priv(dt, category_name, sale_amount)
+            ON `internal`.ecommerce.dwd_trade_order_detail_di
+            TO ROLE `ergouzi`;
+
+
+            -- 资源组：允许用 normal 组跑查询，不给就排不上队
+            -- GROUP 资源组 TO ROLE `角色名`;
+            GRANT USAGE_PRIV ON WORKLOAD GROUP normal TO ROLE `ergouzi`;
+
+
+            SHOW WORKLOAD GROUPS;
+
+            -- 1. 创建账号，同时指定登录默认激活角色（一步完成：创建账号 + 授予角色 + 设置默认激活）
+            CREATE USER IF NOT EXISTS 'sigouzi_account'@'127.0.0.1' IDENTIFIED BY '123456' DEFAULT ROLE 'ergouzi';
+             -- 2. 只修改账号密码，不改动角色、权限
+             ALTER USER '账号'@'%' IDENTIFIED BY '新密码';
+             -- 3. 将角色授予账号：
+             GRANT 'test_user' TO 'sigouzi_account'@'127.0.0.1';
+
+             show roles ;
+
+
+
+            # drois  16核 32g内存
+
+            # doris -> 资源 -> 角色(2) -> 权限
+            # doris -> 资源 -> 角色(16) -> 权限
+
+
+            -- 收回一张表的查询权限
+            REVOKE  Select_priv ON `internal`.ecommerce.dwd_trade_order_detail_d FROM ROLE `角色`;
+            -- 收回指定字段的查询权限（列级权限回收）
+            REVOKE Select_priv(dt, category_name, sale_amount) ON `internal`.ecommerce.dwd_trade_order_detail_di FROM ROLE `角色`;
+
+            -- 解绑账号和角色：角色从账号背包移除，账号本身保留
+            REVOKE `角色` FROM '账号'@'%';
+            -- 删除账号，账号直接销毁
+            DROP USER '账号'@'%';
+            -- 反查：查看该账号被授予的所有角色、权限
+            SHOW GRANTS FOR '账号'@'%';
+
+2. sqlglot技术扩展
+
+   需求: 在执行sql语句之前,进行sql语句的[静态校验]!    (1. 只读 2. 危险语句 (函数)  3. 外面是只读 里面套了dml操作 ...)
+   实现: 1. 使用正则 (正则很难到达危险函数校验)  2. sql校验的技术 sqlglot
+   思路: sql -> sql tree -> 每个节点全部返回 -> 让我们一个一个检查!  -> [静态sql检查]
+   函数:     > 1. `sqlglot.parse(sql)` 解析 SQL 字符串 → 语法树列表   [1. 结构内部细化节点 2. 直接检查sql的合法性  select 1 from ]
+            > 2. `.walk()` 遍历全部语法树节点   [内部检查 -> 遍历树内部的元素 -> node -> node . type ]
+            > 3. `.find_all(exp.func)` 查找未知函数    [walk() -> 所有的节点全部返回 ||  find_all(节点类型) 查询指定节点]
+            > 4. `.sql(dialect="doris")` 语法树转回 SQL 字符串（归一化）   [最终sql的结构化   sql: Select xx from table -> 小写 大写 ]
+   案例1: 节点列表 =  sqlglot.parse(sql)
+          作用1: 检查语法合法性  sqlglot.parse(sql,read="数据库名")  如果语法不合法 直接抛出 ParseSQLError异常 我们可以直接捕捉处理!
+          作用2: 获取sql中语句数量  例如: "select 1 from 表名;" -> 节点列表 长度就是1
+                                       "select 1 from 表名; select 2 from 表名2;" -> 节点列表 长度就是2 [我们后续只能执行单条语句! 所以1条以上直接抛异常!]
+          作用3: 可以判断最外层的节点类型(注意最外层,内部嵌套需要使用后续的walk()获取!)      节点列表[0].type 可以获取类型 或者 .name属性可以
+   案例2: 内部细化节点(遍历父节点和所有的子节点)  node in root.walk()  遍历具体内部的子节点! 做进一步检查!
+          作用1: 细化parse(sql)根(外)节点内的子节点!   node.key -> 获取到节点的标识 -> 识别 delete | update | insert -> 抛出异常了
+          作用2: 检查内部是否是可执行注释 isinstance(node, exp.Hint)  有危险动作,直接异常处理!
+   案例3: 查询指定的节点和函数  func_nodes = root.find_all(exp.Func)
+          作用:  查询指定函数,确定是不是危险函数!  for node in func_nodes :  node.name -> 函数名 in 危险函数清单  raise Xxx
+   案例4: 最后结果的格式化处理
+         normalized = root.sql(dialect="doris", pretty=False -> 不添加换行 / True -> 添加换行 (可视化) )
+3. 前置准备工作
+   3.1 导入异常 app/query/errors.py
+   3.2 装值的实体类  app/query/models/execution.py  [doris执行前后结果和参数]
+   3.3 sqlglot校验的结果 app/query/models/validation.py  [是否成功/成功后格式化的sql语句/失败的原因列表]
+   3.4 明确下 前置sql语法检查(sqlglot) 的具体过程
+       步骤1: 检查语法是否合法 以及 条数是否正确(1)
+       附加步骤: 加载show节点类型 show tables; 合法,其他不合法!
+       步骤2: 检查是否包含非法的节点(walk())
+       步骤3: 检查是否包含非法的函数(find_call())
+       步骤4: 格式化 -> sql
+4. guard服务实现
+     提前检查sql语句合法性
+     位置: app/query/services/guard.py
+
+5. doris查询持久层实现
+     位置: app/query/repositories/doris.py
+     作用: 执行agent生成sql语句! 并且查询对应的结果!
+
+     恒定的技术点:  大量数据查询 + 没有固定的结构   sql core  + stream
+
+     细节1:  except asyncio.CancelledError + await connection.invalidate() [不回收] 外部关闭协程,connection被使用,把这个链接返回连接池! 脏链接! 影响下一次执行!
+     细节2:  except (SQLAlchemyError, TimeoutError) as exc:  闸3: sql中有没有越权 doris抛出异常!  检查异常是不是权限不足的异常 if _is_permission_denied(exc):
+            {1044, 1142, 1143, 1221, 1222, 1223, 1224, 1225, 1227, 5087} -> doris
+
+            | 1044               | 库级无权限         | `Access denied for user 'q' to database 'dw'`     |
+            | 1142               | 表级 SELECT 无权限 | `SELECT command denied to user 'q' for table 't'` |
+            | 1143               | 列级无权限         | 列级 `GRANT` 没覆盖到的列                                 |
+
+     细节3:  [ async ]  with self._connection_provider.engine.connect() as connection:  没有async就是同步! 内部的数据库操作是线程阻塞
+                                    协程1
+            多协程模型    一个线程     协程2
+                                    协程n
+                                    async 协程n+1 -> sql流式执行
+
+     细节4:  不会错误识别日期中的字符为占位符 '16:21' -> '16\:21' stmt = text(sql.replace(":", r"\:"))
+
+     细节5:  大数据读取的时候,不要将数据库数据一次性达到运行内存
+
+            步骤1:  result = await connection.stream(  [doris不一次加载]
+                        stmt,  # sql语句
+                        execution_options={
+                            "stream_results": True,  # 流式返回结果 不要一次加载全部
+                            "yield_per": options.batch_size,  # 每次批量加载的数量  doris内部 每次只加载多少条! 运行内存!
+                        } # 参数  , {key:value}
+                  )
+            步骤2:  async for rows in result.partitions(options.batch_size):  [我们程序也不一次加载所有 部分加载]
+                         yield list(rows) -> 一次返回我本次批量加载的全部!
+            步骤3:  for list(rows)  in  方法()
+     细节6:  column_names = tuple(map(str, result.keys())) 读取列名
+
+
+6. 技术完善和补充
+
+7. 查询和执行服务实现 (executor.py)
+
+   海量数据查询 内存爆炸问题!!
+
+   execute(sql, purpose)  -> stream  ->  csv处理 文件 -> 文件沙箱 -> AnalysisQueryResult(path, columns, row_count, sample)
+
+   位置: app/query/services/executor.py
+   作用: doris的stream查询方法 + 结果的csv落盘 + 上传到沙箱
+
+        1. 为啥要落盘?   延续之前流式读取,不占有所有运行内存
+        2. 落盘为啥选择 TemporaryFile 临时文件流?   临时文件with结束后自动删除! 落盘 -> 节省内存  删除-> 没有 且节省磁盘
+        3. TextIOWrapper(TemporaryFile) ? TemporaryFile字节,字符串包装流 TextIOWrapper , 可以使用字符的形式写入! csv?
+        4. with结构
+             with (
+                    TemporaryFile as temp ,
+                    TextIOWrapper(temp) as text_io
+             )
+                    text_io
+
+                   ||
+
+             with  TemporaryFile as temp :
+                 with  TextIOWrapper(temp) as text_io :
+                     代码
+                 代码 -> text_io
+             代码 -> temp
+
+=========================================
+今日总结:
+   1. 晨考 过往大家需要掌握的核心业务!
+      sql权限校验 [确保sql执行安全]  -> 会说->  [ 流程图
+      agent生成sql语句准确, 提供元数据! -> 哪些元数据 / 元数据如何存储?  -> 会说
+      元数据的存储设计 -> pgsql (白名单和数据支撑 (key:分数))  | es 三个索引  column / metric  2+n / value 没有向量 -> 查询的流程 会话 -   [ 流程图
+      沙箱模块 -> 沙箱设计方案 1. 几个核心组件 7  2. [ 组件之间的调用流程
+   2. doris的权限命令 (角色 / 给角色权限(表/列) / 创建账号  给账号分配角色 资源组 / 回收...)
+   3. guard - 守卫   闸1: sql的静态校验  parse walk  find_all  sql
+   4. guard.py check 搞定
+   5. doris.py  流式执行
+   6. 海量数据查询和储存方案
